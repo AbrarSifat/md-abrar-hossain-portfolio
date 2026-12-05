@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { VERIFIED_CREDENTIALS } from '@/data/portfolio';
 
 export interface MacGeniePointerTarget {
@@ -34,9 +35,11 @@ export const MacGeniePreview: React.FC<MacGeniePreviewProps> = ({
   imageSrc,
   pointerRef,
 }) => {
+  const [mounted, setMounted] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
   const animFrameRef = useRef<number | null>(null);
+  const renderFnRef = useRef<((time: number) => void) | null>(null);
   const progressRef = useRef<number>(0);
   const lastTimeRef = useRef<number | null>(null);
   const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
@@ -56,25 +59,38 @@ export const MacGeniePreview: React.FC<MacGeniePreviewProps> = ({
 
   targetImageSrcRef.current = imageSrc;
 
-  // Preload and pre-decode all certificate images once on mount to avoid first-hover decode stalls
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-
-    PRELOAD_IMAGES.forEach((src) => {
-      if (!imageCacheRef.current.has(src)) {
-        const img = new Image();
-        img.decoding = 'async';
-        img.src = src;
-        if (typeof img.decode === 'function') {
-          img.decode().catch(() => {});
-        }
-        imageCacheRef.current.set(src, img);
-      }
-    });
+    setMounted(true);
   }, []);
 
-  // Sync canvas backing dimensions cleanly
+  const ensureImageCached = (src: string) => {
+    if (typeof window === 'undefined' || imageCacheRef.current.has(src)) return;
+    const img = new Image();
+    img.decoding = 'async';
+    img.addEventListener('load', () => {
+      if (targetImageSrcRef.current === src) {
+        lastDrawnStateRef.current.src = null;
+        if (animFrameRef.current === null && renderFnRef.current) {
+          lastTimeRef.current = null;
+          animFrameRef.current = requestAnimationFrame(renderFnRef.current);
+        }
+      }
+    });
+    img.src = src;
+    if (typeof img.decode === 'function') {
+      img.decode().catch(() => {});
+    }
+    imageCacheRef.current.set(src, img);
+  };
+
+  // Preload and pre-decode all certificate images once on mount to avoid first-hover decode stalls
   useEffect(() => {
+    PRELOAD_IMAGES.forEach(ensureImageCached);
+  }, []);
+
+  // Sync canvas backing dimensions cleanly once portal canvas mounts
+  useEffect(() => {
+    if (!mounted) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     ctxRef.current = canvas.getContext('2d');
@@ -84,8 +100,10 @@ export const MacGeniePreview: React.FC<MacGeniePreviewProps> = ({
       if (!targetCanvas) return;
       const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
       dprRef.current = dpr;
-      targetCanvas.width = Math.floor(window.innerWidth * dpr);
-      targetCanvas.height = Math.floor(window.innerHeight * dpr);
+      const w = targetCanvas.clientWidth || document.documentElement.clientWidth || window.innerWidth;
+      const h = targetCanvas.clientHeight || window.innerHeight;
+      targetCanvas.width = Math.floor(w * dpr);
+      targetCanvas.height = Math.floor(h * dpr);
       lastDirtyRectRef.current = null;
       lastDrawnStateRef.current = { x: -1, y: -1, p: -1, src: null };
     };
@@ -99,21 +117,14 @@ export const MacGeniePreview: React.FC<MacGeniePreviewProps> = ({
         animFrameRef.current = null;
       }
     };
-  }, []);
+  }, [mounted]);
 
   // Trigger or update animation ONLY when hovered certificate changes — never tear down on mousemove
   useEffect(() => {
+    if (!mounted) return;
     if (imageSrc) {
       currentImageSrcRef.current = imageSrc;
-      if (!imageCacheRef.current.has(imageSrc)) {
-        const img = new Image();
-        img.decoding = 'async';
-        img.src = imageSrc;
-        if (typeof img.decode === 'function') {
-          img.decode().catch(() => {});
-        }
-        imageCacheRef.current.set(imageSrc, img);
-      }
+      ensureImageCached(imageSrc);
     }
 
     const render = (time: number) => {
@@ -136,10 +147,15 @@ export const MacGeniePreview: React.FC<MacGeniePreviewProps> = ({
       // Update smoothed card center without touching React state
       let isMoving = false;
       if (target) {
+        const vw = canvasRef.current?.clientWidth || document.documentElement.clientWidth || window.innerWidth;
+        const vh = canvasRef.current?.clientHeight || window.innerHeight;
         const minX = CARD_WIDTH / 2 + 20;
-        const maxX = window.innerWidth - CARD_WIDTH / 2 - 20;
+        const maxX = Math.max(minX, vw - CARD_WIDTH / 2 - 20);
         const targetX = Math.max(minX, Math.min(target.x, maxX));
-        const targetY = target.rowY + (target.y - target.rowY) * 0.28;
+        const rawY = target.rowY + (target.y - target.rowY) * 0.28;
+        const minY = CARD_HEIGHT / 2 + 12;
+        const maxY = Math.max(minY, vh - CARD_HEIGHT / 2 - 12);
+        const targetY = Math.max(minY, Math.min(rawY, maxY));
 
         if (currentCenterRef.current.x === 0 && currentCenterRef.current.y === 0) {
           currentCenterRef.current = { x: targetX, y: targetY };
@@ -342,21 +358,27 @@ export const MacGeniePreview: React.FC<MacGeniePreviewProps> = ({
       }
     };
 
+    renderFnRef.current = render;
+
     if (animFrameRef.current === null && (imageSrc || progressRef.current > 0)) {
       lastTimeRef.current = null;
       animFrameRef.current = requestAnimationFrame(render);
     }
-  }, [imageSrc, pointerRef]);
+  }, [imageSrc, pointerRef, mounted]);
 
-  return (
+  if (!mounted || typeof document === 'undefined') return null;
+
+  return createPortal(
     <canvas
       ref={canvasRef}
-      className="pointer-events-none fixed inset-0 z-50 hidden md:block"
+      data-mac-genie-preview="true"
+      className="pointer-events-none fixed inset-0 z-[45] hidden md:block"
       style={{
-        width: '100vw',
-        height: '100vh',
+        width: '100%',
+        height: '100%',
         transform: 'translateZ(0)',
       }}
-    />
+    />,
+    document.body
   );
 };

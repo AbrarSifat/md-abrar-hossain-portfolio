@@ -139,10 +139,11 @@ interface EggPixelMap {
   effNx: Float32Array;
   effNy: Float32Array;
   effNz: Float32Array;
-  geomNz: Float32Array;
+  geomRim: Float32Array;
   albedoShift: Float32Array;
   edgeCrease: Float32Array;
-  fragmentId: Uint8Array;
+  baseLitBias: Float32Array;
+  seamIndices: Uint32Array;
   seamStage: Uint8Array; // 0 = interior, 1..4 = fracture seam activation stage
   seamDist: Uint8Array; // 1 = crack center, 2 = chamfer bevel lip
   fragments: FragmentMeta[];
@@ -225,9 +226,10 @@ function buildVoronoiEggMap(): EggPixelMap {
   const effNx = new Float32Array(maxPixels);
   const effNy = new Float32Array(maxPixels);
   const effNz = new Float32Array(maxPixels);
-  const geomNz = new Float32Array(maxPixels);
+  const geomRim = new Float32Array(maxPixels);
   const albedoShift = new Float32Array(maxPixels);
   const edgeCrease = new Float32Array(maxPixels);
+  const baseLitBias = new Float32Array(maxPixels);
   const fragmentId = new Uint8Array(maxPixels);
   const seamStage = new Uint8Array(maxPixels);
   const seamDist = new Uint8Array(maxPixels);
@@ -300,15 +302,19 @@ function buildVoronoiEggMap(): EggPixelMap {
       gridFrag[boxIdx] = bestSeed.fragId;
       gridPixelIndex[boxIdx] = count;
 
+      const rimVal = Math.pow(1 - gNz, 2.2);
+      const aShift = bestSeed.tint * coreBlend;
+
       pxX[count] = px;
       pxY[count] = py;
       pxIdx[count] = (py * CANVAS_W + px) * 4;
       effNx[count] = eNx * eInv;
       effNy[count] = eNy * eInv;
       effNz[count] = eNz * eInv;
-      geomNz[count] = gNz;
-      albedoShift[count] = bestSeed.tint * coreBlend;
+      geomRim[count] = rimVal;
+      albedoShift[count] = aShift;
       edgeCrease[count] = crease;
+      baseLitBias[count] = 0.14 + aShift + rimVal * 0.08 - crease * 0.14;
       fragmentId[count] = bestSeed.fragId;
       count++;
     }
@@ -321,6 +327,7 @@ function buildVoronoiEggMap(): EggPixelMap {
   const fragMaxY = new Int32Array(FRAGMENT_COUNT).fill(0);
   const fragPixels: number[][] = Array.from({ length: FRAGMENT_COUNT }, () => []);
   const fragBorders: number[][] = Array.from({ length: FRAGMENT_COUNT }, () => []);
+  const seamIndexList: number[] = [];
 
   for (let i = 0; i < count; i++) {
     const f = fragmentId[i];
@@ -360,6 +367,9 @@ function buildVoronoiEggMap(): EggPixelMap {
       const stageA = FRAGMENT_CONFIGS[f].crackStage;
       const stageB = FRAGMENT_CONFIGS[neighborFrag].crackStage;
       seamStage[i] = Math.min(stageA, stageB);
+      if (seamDist[i] <= 2) {
+        seamIndexList.push(i);
+      }
       if (nearestDist <= 2) {
         fragBorders[f].push(1);
       } else {
@@ -397,50 +407,51 @@ function buildVoronoiEggMap(): EggPixelMap {
     effNx: effNx.subarray(0, count),
     effNy: effNy.subarray(0, count),
     effNz: effNz.subarray(0, count),
-    geomNz: geomNz.subarray(0, count),
+    geomRim: geomRim.subarray(0, count),
     albedoShift: albedoShift.subarray(0, count),
     edgeCrease: edgeCrease.subarray(0, count),
-    fragmentId: fragmentId.subarray(0, count),
+    baseLitBias: baseLitBias.subarray(0, count),
+    seamIndices: Uint32Array.from(seamIndexList),
     seamStage: seamStage.subarray(0, count),
     seamDist: seamDist.subarray(0, count),
     fragments,
   };
 }
 
-/** Maps scalar illumination into an antique bronze -> champagne gold -> ivory specular ramp. */
-function computeGoldRgb(
+/** Maps scalar illumination into a packed 24-bit antique bronze -> champagne gold -> ivory RGB integer without heap allocations. */
+function packGoldRgb(
   lit: number,
   specSharp: number,
   amberBounce: number,
   isLight: boolean
-): [number, number, number] {
-  const t = clamp01(lit);
+): number {
+  const t = lit < 0 ? 0 : lit > 1 ? 1 : lit;
   let r: number;
   let g: number;
   let b: number;
 
   if (t < 0.28) {
-    const k = t / 0.28;
+    const k = t * (1 / 0.28);
     r = (isLight ? 92 : 76) + k * 66;
     g = (isLight ? 58 : 48) + k * 52;
     b = (isLight ? 16 : 12) + k * 24;
   } else if (t < 0.68) {
-    const k = (t - 0.28) / 0.4;
+    const k = (t - 0.28) * 2.5;
     r = 158 + k * 66;
     g = 110 + k * 76;
     b = 40 + k * 74;
   } else {
-    const k = (t - 0.68) / 0.32;
+    const k = (t - 0.68) * 3.125;
     r = 224 + k * 28;
     g = 186 + k * 58;
     b = 114 + k * 108;
   }
 
-  r += specSharp * 58 + amberBounce * 54;
-  g += specSharp * 58 + amberBounce * 26;
-  b += specSharp * 54 + amberBounce * 4;
+  r = Math.min(255, (r + specSharp * 58 + amberBounce * 54) | 0);
+  g = Math.min(255, (g + specSharp * 58 + amberBounce * 26) | 0);
+  b = Math.min(255, (b + specSharp * 54 + amberBounce * 4) | 0);
 
-  return [Math.min(255, r), Math.min(255, g), Math.min(255, b)];
+  return (r << 16) | (g << 8) | b;
 }
 
 interface ShardSprites {
@@ -451,13 +462,14 @@ interface ShardSprites {
   hSvg: number;
 }
 
-/** Pre-renders dome-up hammered-gold, concave 3D satin interior, and silhouette shadow sprites for each piece. */
-function createFragmentSprites(
+/** Pre-renders dome-up hammered-gold, concave 3D satin interior, and silhouette shadow sprites for one shard. */
+function createFragmentSpriteAt(
   eggMap: EggPixelMap,
+  fragIdx: number,
   tiltX: number,
   tiltY: number,
   isLight: boolean
-): ShardSprites[] {
+): ShardSprites {
   const PAD = 4; // padding for 3D cross-section bevel thickness
   const lxRaw = -0.34 + tiltX * 0.25;
   const lyRaw = -0.36 + tiltY * 0.2;
@@ -479,9 +491,9 @@ function createFragmentSprites(
   const shadowG = isLight ? 24 : 0;
   const shadowB = isLight ? 20 : 0;
 
-  return eggMap.fragments.map((frag, fragIdx) => {
-    const wPx = frag.maxX - frag.minX + 1 + PAD * 2;
-    const hPx = frag.maxY - frag.minY + 1 + PAD * 2;
+  const frag = eggMap.fragments[fragIdx];
+  const wPx = frag.maxX - frag.minX + 1 + PAD * 2;
+  const hPx = frag.maxY - frag.minY + 1 + PAD * 2;
     // Transform global key light into the shard's settled local rotation frame for consistent bowl lighting
     const targetRot = FRAGMENT_CONFIGS[fragIdx].targetRot;
     const cosR = Math.cos(-targetRot);
@@ -557,19 +569,24 @@ function createFragmentSprites(
       const nz = eggMap.effNz[idx];
       const diff = Math.max(0, nx * lx + ny * ly + nz * lz);
       const nDotH = Math.max(0, nx * hx + ny * hy + nz * hz);
-      const specWide = Math.pow(nDotH, 10) * 0.24;
-      const specSharp = Math.pow(nDotH, 46);
-      const rim = Math.pow(1 - eggMap.geomNz[idx], 2.2);
+      const p2 = nDotH * nDotH;
+      const p4 = p2 * p2;
+      const p8 = p4 * p4;
+      const specWide = p8 * p2 * 0.24;
+      const p16 = p8 * p8;
+      const specSharp = p16 * p16 * p8 * p4 * p2;
+      const rim = eggMap.geomRim[idx];
       const amberBounce = rim * Math.max(0, 0.65 - diff) * 0.85;
       const lit =
-        0.16 +
+        0.02 +
         diff * 0.66 +
         specWide +
-        eggMap.albedoShift[idx] +
-        rim * 0.08 -
-        eggMap.edgeCrease[idx] * 0.14;
+        eggMap.baseLitBias[idx];
 
-      const [r, g, b] = computeGoldRgb(lit, specSharp, amberBounce, isLight);
+      const packed = packGoldRgb(lit, specSharp, amberBounce, isLight);
+      const r = (packed >>> 16) & 255;
+      const g = (packed >>> 8) & 255;
+      const b = packed & 255;
       const isBorder = frag.borderPixelFlags[k] === 1;
       // Sharp champagne glint along fractured rim cuts
       fData[off] = Math.min(255, isBorder ? r + 24 : r);
@@ -591,7 +608,10 @@ function createFragmentSprites(
       const bNz = Math.sqrt(Math.max(0.18, 1 - Math.min(0.82, bNx * bNx + bNy * bNy)));
       const cupDiff = Math.max(0, bNx * bLx + bNy * bLy + bNz * lz);
       const cupH = Math.max(0, bNx * bHx + bNy * bHy + bNz * hz);
-      const cupSpec = Math.pow(cupH, 16) * 0.28;
+      const ch2 = cupH * cupH;
+      const ch4 = ch2 * ch2;
+      const ch8 = ch4 * ch4;
+      const cupSpec = ch8 * ch8 * 0.28;
       const cupAO = 0.78 + 0.22 * Math.sqrt(rSq);
       const cav = clamp01(
         (0.18 +
@@ -633,18 +653,17 @@ function createFragmentSprites(
       }
     }
 
-    fCtx.putImageData(fImg, 0, 0);
-    bCtx.putImageData(bImg, 0, 0);
-    sCtx.putImageData(sImg, 0, 0);
+  fCtx.putImageData(fImg, 0, 0);
+  bCtx.putImageData(bImg, 0, 0);
+  sCtx.putImageData(sImg, 0, 0);
 
-    return {
-      front,
-      back,
-      shadow,
-      wSvg: wPx / PX_SCALE,
-      hSvg: hPx / PX_SCALE,
-    };
-  });
+  return {
+    front,
+    back,
+    shadow,
+    wSvg: wPx / PX_SCALE,
+    hSvg: hPx / PX_SCALE,
+  };
 }
 
 interface FallingPieceState {
@@ -724,6 +743,8 @@ function buildInitialPhysics(
     };
   });
 
+  pieces.sort((a, b) => a.groundY - b.groundY);
+
   // Extra jagged micro-splinters and golden dust collapsing cleanly with the crater shards
   const extraCrumbs: FallingCrumbState[] = Array.from({ length: 24 }, (_, i) => {
     const dir = i % 2 === 0 ? -1 : 1;
@@ -753,18 +774,34 @@ export const ArtifactEggSection: React.FC = () => {
 
   const [taps, setTaps] = useState(0);
   const [tapPulseKey, setTapPulseKey] = useState(0);
+  const [nearViewport, setNearViewport] = useState(false);
   const wobbleDirRef = useRef(1);
   const wobbleControls = useAnimation();
 
+  const sectionRef = useRef<HTMLElement>(null);
   const stageRef = useRef<HTMLButtonElement>(null);
   const intactCanvasRef = useRef<HTMLCanvasElement>(null);
   const shatterCanvasRef = useRef<HTMLCanvasElement>(null);
+  const intactCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const shatterCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const hoverTargetRef = useRef({ x: 0, y: 0 });
   const lightRafRef = useRef<number | null>(null);
   const physicsRafRef = useRef<number | null>(null);
 
   const intactBufferRef = useRef<ImageData | null>(null);
+  const baseCacheRef = useRef<{
+    data: Uint8ClampedArray;
+    tiltX: number;
+    tiltY: number;
+    isLight: boolean;
+  } | null>(null);
+  const horizonGradCacheRef = useRef<{
+    ctx: CanvasRenderingContext2D;
+    lightMode: boolean;
+    grad: CanvasGradient;
+  } | null>(null);
   const shardSpritesRef = useRef<ShardSprites[] | null>(null);
+  const shardSpritesMetaRef = useRef<{ isLight: boolean; builtCount: number } | null>(null);
   const preCrumbsRef = useRef<FallingCrumbState[]>([]);
   const physicsRef = useRef<{
     pieces: FallingPieceState[];
@@ -784,95 +821,120 @@ export const ArtifactEggSection: React.FC = () => {
       const buffer = intactBufferRef.current;
       const out = buffer.data;
 
-      const lxRaw = -0.34 + tiltX * 0.28;
-      const lyRaw = -0.36 + tiltY * 0.22;
-      const lzRaw = 0.87;
-      const lInv = 1 / Math.hypot(lxRaw, lyRaw, lzRaw);
-      const lx = lxRaw * lInv;
-      const ly = lyRaw * lInv;
-      const lz = lzRaw * lInv;
-
-      const hxRaw = lx;
-      const hyRaw = ly;
-      const hzRaw = lz + 1;
-      const hInv = 1 / Math.hypot(hxRaw, hyRaw, hzRaw);
-      const hx = hxRaw * hInv;
-      const hy = hyRaw * hInv;
-      const hz = hzRaw * hInv;
-
       const {
         count,
         pxIdx,
         effNx,
         effNy,
         effNz,
-        geomNz,
-        albedoShift,
-        edgeCrease,
+        geomRim,
+        baseLitBias,
+        seamIndices,
         seamStage,
         seamDist,
       } = eggMap;
 
-      for (let i = 0; i < count; i++) {
-        const sStage = seamStage[i];
-        const sDist = seamDist[i];
-        const activeCrack = currentTaps > 0 && sStage > 0 && sStage <= currentTaps;
+      const cached = baseCacheRef.current;
+      const cacheValid =
+        cached !== null &&
+        cached.isLight === lightMode &&
+        Math.abs(cached.tiltX - tiltX) < 0.002 &&
+        Math.abs(cached.tiltY - tiltY) < 0.002;
 
-        if (activeCrack && sDist === 1) {
-          // Deep Voronoi seam crevice, glowing warm amber when taps reach 3..4
-          if (currentTaps >= 3) {
-            const heat = currentTaps === 4 ? 1 : 0.45;
-            out[pxIdx[i]] = Math.round(38 + heat * 165);
-            out[pxIdx[i] + 1] = Math.round(22 + heat * 96);
-            out[pxIdx[i] + 2] = Math.round(6 + heat * 20);
-          } else {
-            out[pxIdx[i]] = 34;
-            out[pxIdx[i] + 1] = 19;
-            out[pxIdx[i] + 2] = 5;
-          }
-          out[pxIdx[i] + 3] = 255;
-          continue;
+      if (cacheValid && cached) {
+        out.set(cached.data);
+      } else {
+        const lxRaw = -0.34 + tiltX * 0.28;
+        const lyRaw = -0.36 + tiltY * 0.22;
+        const lzRaw = 0.87;
+        const lInv = 1 / Math.hypot(lxRaw, lyRaw, lzRaw);
+        const lx = lxRaw * lInv;
+        const ly = lyRaw * lInv;
+        const lz = lzRaw * lInv;
+
+        const hxRaw = lx;
+        const hyRaw = ly;
+        const hzRaw = lz + 1;
+        const hInv = 1 / Math.hypot(hxRaw, hyRaw, hzRaw);
+        const hx = hxRaw * hInv;
+        const hy = hyRaw * hInv;
+        const hz = hzRaw * hInv;
+
+        for (let i = 0; i < count; i++) {
+          const nx = effNx[i];
+          const ny = effNy[i];
+          const nz = effNz[i];
+          const diff = Math.max(0, nx * lx + ny * ly + nz * lz);
+          const nDotH = Math.max(0, nx * hx + ny * hy + nz * hz);
+          const p2 = nDotH * nDotH;
+          const p4 = p2 * p2;
+          const p8 = p4 * p4;
+          const specWide = p8 * p2 * 0.24;
+          const p16 = p8 * p8;
+          const specSharp = p16 * p16 * p8 * p4 * p2;
+          const amberBounce = geomRim[i] * Math.max(0, 0.65 - diff) * 0.85;
+          const lit = diff * 0.66 + specWide + baseLitBias[i];
+          const packed = packGoldRgb(lit, specSharp, amberBounce, lightMode);
+          const p = pxIdx[i];
+          out[p] = (packed >>> 16) & 255;
+          out[p + 1] = (packed >>> 8) & 255;
+          out[p + 2] = packed & 255;
+          out[p + 3] = 255;
         }
 
-        const nx = effNx[i];
-        const ny = effNy[i];
-        const nz = effNz[i];
-        const diff = Math.max(0, nx * lx + ny * ly + nz * lz);
-        const nDotH = Math.max(0, nx * hx + ny * hy + nz * hz);
-        const specWide = Math.pow(nDotH, 10) * 0.24;
-        const specSharp = Math.pow(nDotH, 46);
-        const rim = Math.pow(1 - geomNz[i], 2.2);
-        const amberBounce = rim * Math.max(0, 0.65 - diff) * 0.85;
-        const lit =
-          0.14 +
-          diff * 0.66 +
-          specWide +
-          albedoShift[i] +
-          rim * 0.08 -
-          edgeCrease[i] * 0.14;
-
-        let [r, g, b] = computeGoldRgb(lit, specSharp, amberBounce, lightMode);
-
-        // Widen older fractures at tap 4 + chamfer sunlit catch-light along crack borders
-        if (activeCrack && sDist === 2) {
-          if (currentTaps >= 4 && sStage <= 2) {
-            r = 56;
-            g = 34;
-            b = 10;
-          } else {
-            r = Math.min(255, r + 26);
-            g = Math.min(255, g + 22);
-            b = Math.min(255, b + 14);
-          }
+        if (!baseCacheRef.current) {
+          baseCacheRef.current = {
+            data: new Uint8ClampedArray(out),
+            tiltX,
+            tiltY,
+            isLight: lightMode,
+          };
+        } else {
+          baseCacheRef.current.data.set(out);
+          baseCacheRef.current.tiltX = tiltX;
+          baseCacheRef.current.tiltY = tiltY;
+          baseCacheRef.current.isLight = lightMode;
         }
-
-        out[pxIdx[i]] = r;
-        out[pxIdx[i] + 1] = g;
-        out[pxIdx[i] + 2] = b;
-        out[pxIdx[i] + 3] = 255;
       }
 
-      intactCanvasRef.current?.getContext('2d')?.putImageData(buffer, 0, 0);
+      // Overlay active Voronoi crack crevices & chamfer glints (~2,500 seam pixels vs full shell)
+      if (currentTaps > 0) {
+        for (let k = 0; k < seamIndices.length; k++) {
+          const i = seamIndices[k];
+          const sStage = seamStage[i];
+          if (sStage === 0 || sStage > currentTaps) continue;
+          const sDist = seamDist[i];
+          const p = pxIdx[i];
+
+          if (sDist === 1) {
+            if (currentTaps >= 3) {
+              const heat = currentTaps === 4 ? 1 : 0.45;
+              out[p] = (38 + heat * 165) | 0;
+              out[p + 1] = (22 + heat * 96) | 0;
+              out[p + 2] = (6 + heat * 20) | 0;
+            } else {
+              out[p] = 34;
+              out[p + 1] = 19;
+              out[p + 2] = 5;
+            }
+          } else if (sDist === 2) {
+            if (currentTaps >= 4 && sStage <= 2) {
+              out[p] = 56;
+              out[p + 1] = 34;
+              out[p + 2] = 10;
+            } else {
+              out[p] = Math.min(255, out[p] + 26);
+              out[p + 1] = Math.min(255, out[p + 1] + 22);
+              out[p + 2] = Math.min(255, out[p + 2] + 14);
+            }
+          }
+        }
+      }
+
+      if (!intactCtxRef.current && intactCanvasRef.current) {
+        intactCtxRef.current = intactCanvasRef.current.getContext('2d');
+      }
+      intactCtxRef.current?.putImageData(buffer, 0, 0);
     },
     [eggMap]
   );
@@ -885,31 +947,42 @@ export const ArtifactEggSection: React.FC = () => {
       const sprites = shardSpritesRef.current;
       if (!canvas || !state) return;
 
-      const ctx = canvas.getContext('2d');
+      if (!shatterCtxRef.current) {
+        shatterCtxRef.current = canvas.getContext('2d');
+      }
+      const ctx = shatterCtxRef.current;
       if (!ctx) return;
 
       ctx.save();
       ctx.setTransform(PX_SCALE, 0, 0, PX_SCALE, 0, 0);
       ctx.clearRect(0, 0, VIEW_W, VIEW_H);
 
-      // Feathered neutral floor occlusion grounding the collapsed crater without synthetic color glow
-      const horizonGrad = ctx.createRadialGradient(
-        EGG_CX + 6,
-        FLOOR_GLOW_Y + 8,
-        12,
-        EGG_CX + 6,
-        FLOOR_GLOW_Y + 8,
-        162
-      );
-      if (lightMode) {
-        horizonGrad.addColorStop(0, 'rgba(28, 24, 20, 0.085)');
-        horizonGrad.addColorStop(0.55, 'rgba(28, 24, 20, 0.032)');
-        horizonGrad.addColorStop(1, 'rgba(28, 24, 20, 0)');
+      // Cached neutral floor occlusion grounding the collapsed crater without synthetic color glow
+      let horizonGrad: CanvasGradient;
+      const cachedGrad = horizonGradCacheRef.current;
+      if (cachedGrad && cachedGrad.ctx === ctx && cachedGrad.lightMode === lightMode) {
+        horizonGrad = cachedGrad.grad;
       } else {
-        horizonGrad.addColorStop(0, 'rgba(0, 0, 0, 0.36)');
-        horizonGrad.addColorStop(0.55, 'rgba(0, 0, 0, 0.14)');
-        horizonGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        horizonGrad = ctx.createRadialGradient(
+          EGG_CX + 6,
+          FLOOR_GLOW_Y + 8,
+          12,
+          EGG_CX + 6,
+          FLOOR_GLOW_Y + 8,
+          162
+        );
+        if (lightMode) {
+          horizonGrad.addColorStop(0, 'rgba(28, 24, 20, 0.085)');
+          horizonGrad.addColorStop(0.55, 'rgba(28, 24, 20, 0.032)');
+          horizonGrad.addColorStop(1, 'rgba(28, 24, 20, 0)');
+        } else {
+          horizonGrad.addColorStop(0, 'rgba(0, 0, 0, 0.36)');
+          horizonGrad.addColorStop(0.55, 'rgba(0, 0, 0, 0.14)');
+          horizonGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        }
+        horizonGradCacheRef.current = { ctx, lightMode, grad: horizonGrad };
       }
+
       ctx.save();
       ctx.translate(EGG_CX + 6, FLOOR_GLOW_Y + 8);
       ctx.scale(1, 0.22);
@@ -920,8 +993,7 @@ export const ArtifactEggSection: React.FC = () => {
       ctx.fill();
       ctx.restore();
 
-      // Depth sort pieces back-to-front by floor groundY for realistic pile occlusion
-      const sortedPieces = state.pieces.slice().sort((a, b) => a.groundY - b.groundY);
+      const sortedPieces = state.pieces;
 
       if (sprites) {
         // Pass 1: tight contact ambient occlusion + directional silhouette shadow cast lower-right
@@ -1000,7 +1072,39 @@ export const ArtifactEggSection: React.FC = () => {
     []
   );
 
-  // Sync intact shell OR rebuild theme-adapted sprites when theme switches while broken
+  const warmShardSpritesBatch = useCallback(
+    (lightMode: boolean, batchSize: number) => {
+      const total = eggMap.fragments.length;
+      let list = shardSpritesRef.current;
+      let meta = shardSpritesMetaRef.current;
+      if (!list || !meta || meta.isLight !== lightMode) {
+        list = new Array<ShardSprites>(total);
+        meta = { isLight: lightMode, builtCount: 0 };
+        shardSpritesRef.current = list;
+        shardSpritesMetaRef.current = meta;
+      }
+      if (meta.builtCount >= total) return false;
+      const end = Math.min(total, meta.builtCount + batchSize);
+      const tx = hoverTargetRef.current.x;
+      const ty = hoverTargetRef.current.y;
+      for (let i = meta.builtCount; i < end; i++) {
+        list[i] = createFragmentSpriteAt(eggMap, i, tx, ty, lightMode);
+      }
+      meta.builtCount = end;
+      return end < total;
+    },
+    [eggMap]
+  );
+
+  const ensureShardSprites = useCallback(
+    (lightMode: boolean) => {
+      warmShardSpritesBatch(lightMode, eggMap.fragments.length);
+      return shardSpritesRef.current!;
+    },
+    [warmShardSpritesBatch, eggMap]
+  );
+
+  // Sync intact shell OR rebuild theme-adapted sprites only when needed
   useEffect(() => {
     if (taps < MAX_TAPS) {
       drawIntactEgg(hoverTargetRef.current.x, hoverTargetRef.current.y, taps, isLight);
@@ -1008,19 +1112,72 @@ export const ArtifactEggSection: React.FC = () => {
         physicsRef.current = { pieces: [], crumbs: preCrumbsRef.current, burstAge: 1 };
         renderShatterFrame(isLight);
       } else if (shatterCanvasRef.current) {
-        const ctx = shatterCanvasRef.current.getContext('2d');
-        ctx?.clearRect(0, 0, CANVAS_W, CANVAS_H);
+        if (!shatterCtxRef.current) {
+          shatterCtxRef.current = shatterCanvasRef.current.getContext('2d');
+        }
+        shatterCtxRef.current?.clearRect(0, 0, CANVAS_W, CANVAS_H);
       }
     } else if (typeof document !== 'undefined') {
-      shardSpritesRef.current = createFragmentSprites(
-        eggMap,
-        hoverTargetRef.current.x,
-        hoverTargetRef.current.y,
-        isLight
-      );
-      renderShatterFrame(isLight);
+      ensureShardSprites(isLight);
+      if (!physicsRafRef.current) {
+        renderShatterFrame(isLight);
+      }
     }
-  }, [drawIntactEgg, renderShatterFrame, eggMap, taps, isLight]);
+  }, [drawIntactEgg, renderShatterFrame, ensureShardSprites, taps, isLight]);
+
+  // Pre-warm script fonts & offscreen shard sprites in tiny idle slices as #artifact nears viewport
+  useEffect(() => {
+    const el = sectionRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setNearViewport(true);
+      return;
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setNearViewport(true);
+          io.disconnect();
+        }
+      },
+      { rootMargin: '80px 0px' }
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!nearViewport || typeof document === 'undefined') return;
+    let active = true;
+    let idleId: number | null = null;
+    let timerId: number | null = null;
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+
+    const scheduleSlice = () => {
+      if (!active) return;
+      const run = () => {
+        if (!active) return;
+        const hasMore = warmShardSpritesBatch(isLight, 2);
+        if (hasMore && active) {
+          scheduleSlice();
+        }
+      };
+      if (typeof win.requestIdleCallback === 'function') {
+        idleId = win.requestIdleCallback(run, { timeout: 200 });
+      } else {
+        timerId = window.setTimeout(run, 18);
+      }
+    };
+
+    scheduleSlice();
+    return () => {
+      active = false;
+      if (idleId !== null) win.cancelIdleCallback?.(idleId);
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [nearViewport, isLight, warmShardSpritesBatch]);
 
   useEffect(() => {
     return () => {
@@ -1172,12 +1329,7 @@ export const ArtifactEggSection: React.FC = () => {
 
     if (next >= MAX_TAPS) {
       sounds.playEggHatch();
-      shardSpritesRef.current = createFragmentSprites(
-        eggMap,
-        hoverTargetRef.current.x,
-        hoverTargetRef.current.y,
-        isLight
-      );
+      ensureShardSprites(isLight);
       physicsRef.current = {
         ...buildInitialPhysics(eggMap, preCrumbsRef.current),
         burstAge: 0,
@@ -1258,12 +1410,13 @@ export const ArtifactEggSection: React.FC = () => {
 
   return (
     <section
+      ref={sectionRef}
       id="artifact"
       aria-label="Break the barrier — interactive golden egg"
       className={`relative overflow-x-clip border-t border-alabaster/[0.08] bg-void py-16 sm:py-24 transition-colors duration-500 ${CONSTELLATION_FONT_CLASSES}`}
     >
-      {/* Pre-warm asynchronous script WOFF2 fonts cleanly as soon as the user begins tapping */}
-      {taps >= 1 && !isCracked && (
+      {/* Pre-warm asynchronous script WOFF2 fonts as section nears viewport before cracking */}
+      {(nearViewport || taps >= 1) && !isCracked && (
         <div
           aria-hidden="true"
           className="pointer-events-none absolute left-0 top-0 -z-10 h-px w-px overflow-hidden opacity-0 select-none"

@@ -450,6 +450,36 @@ function computeGreetingTargets(
   }));
 }
 
+const BUCKET_LEVELS = 4;
+const LIGHT_RIBBON_OUTER = Array.from(
+  { length: BUCKET_LEVELS },
+  (_, i) => `rgba(205, 152, 62, ${(((i + 1) / BUCKET_LEVELS) * 0.65).toFixed(2)})`
+);
+const LIGHT_RIBBON_HEAD = Array.from(
+  { length: BUCKET_LEVELS },
+  (_, i) => `rgba(166, 114, 28, ${(((i + 1) / BUCKET_LEVELS) * 0.92).toFixed(2)})`
+);
+const DARK_RIBBON_OUTER = Array.from(
+  { length: BUCKET_LEVELS },
+  (_, i) => `rgba(232, 184, 92, ${(((i + 1) / BUCKET_LEVELS) * 0.72).toFixed(2)})`
+);
+const DARK_RIBBON_HEAD = Array.from(
+  { length: BUCKET_LEVELS },
+  (_, i) => `rgba(255, 246, 214, ${(((i + 1) / BUCKET_LEVELS) * 0.95).toFixed(2)})`
+);
+const LIGHT_SPARK_HEAD = Array.from(
+  { length: BUCKET_LEVELS },
+  (_, i) => `rgba(166, 114, 24, ${(((i + 1) / BUCKET_LEVELS) * 0.9).toFixed(2)})`
+);
+const DARK_SPARK_WARM = Array.from(
+  { length: BUCKET_LEVELS },
+  (_, i) => `rgba(255, 248, 224, ${(((i + 1) / BUCKET_LEVELS) * 0.95).toFixed(2)})`
+);
+const DARK_SPARK_AMBER = Array.from(
+  { length: BUCKET_LEVELS },
+  (_, i) => `rgba(232, 186, 98, ${(((i + 1) / BUCKET_LEVELS) * 0.92).toFixed(2)})`
+);
+
 export const EggGreetingConstellation: React.FC<ConstellationProps> = ({
   isCracked,
   isLight,
@@ -457,6 +487,7 @@ export const EggGreetingConstellation: React.FC<ConstellationProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const fxCanvasRef = useRef<HTMLCanvasElement>(null);
+  const fxCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const wordRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const particlesRef = useRef<GreetingParticle[]>([]);
   const sparksRef = useRef<FountainSpark[]>([]);
@@ -469,6 +500,15 @@ export const EggGreetingConstellation: React.FC<ConstellationProps> = ({
     active: false,
   });
   const rafRef = useRef<number | null>(null);
+  const inViewportRef = useRef<boolean>(true);
+  const containerRectRef = useRef<{
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+  } | null>(null);
+  const rectDirtyRef = useRef<boolean>(true);
+  const lastOpacityRef = useRef<Float32Array | null>(null);
   const dimsRef = useRef<GreetingBoxSize[]>([]);
   const metricsRef = useRef<{
     wrapW: number;
@@ -489,6 +529,14 @@ export const EggGreetingConstellation: React.FC<ConstellationProps> = ({
     const cRect = container.getBoundingClientRect();
     const sRect = stageEl.getBoundingClientRect();
     if (cRect.width < 120 || cRect.height < 120) return null;
+
+    containerRectRef.current = {
+      left: cRect.left,
+      top: cRect.top,
+      right: cRect.right,
+      bottom: cRect.bottom,
+    };
+    rectDirtyRef.current = false;
 
     const relLeft = sRect.left - cRect.left;
     const relTop = sRect.top - cRect.top;
@@ -518,10 +566,24 @@ export const EggGreetingConstellation: React.FC<ConstellationProps> = ({
   useEffect(() => {
     if (!isCracked) return;
 
+    const markRectDirty = () => {
+      rectDirtyRef.current = true;
+    };
+
     const handleMove = (e: PointerEvent) => {
       const el = containerRef.current;
       if (!el) return;
-      const rect = el.getBoundingClientRect();
+      if (rectDirtyRef.current || !containerRectRef.current) {
+        const fresh = el.getBoundingClientRect();
+        containerRectRef.current = {
+          left: fresh.left,
+          top: fresh.top,
+          right: fresh.right,
+          bottom: fresh.bottom,
+        };
+        rectDirtyRef.current = false;
+      }
+      const rect = containerRectRef.current;
       const inside =
         e.clientX >= rect.left - 36 &&
         e.clientX <= rect.right + 36 &&
@@ -539,8 +601,10 @@ export const EggGreetingConstellation: React.FC<ConstellationProps> = ({
     };
 
     window.addEventListener('pointermove', handleMove, { passive: true });
+    window.addEventListener('scroll', markRectDirty, { passive: true });
     return () => {
       window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('scroll', markRectDirty);
       pointerRef.current.active = false;
     };
   }, [isCracked]);
@@ -552,6 +616,10 @@ export const EggGreetingConstellation: React.FC<ConstellationProps> = ({
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
+      fxCtxRef.current = null;
+      lastOpacityRef.current = null;
+      containerRectRef.current = null;
+      rectDirtyRef.current = true;
       particlesRef.current = [];
       sparksRef.current = [];
       return;
@@ -573,12 +641,13 @@ export const EggGreetingConstellation: React.FC<ConstellationProps> = ({
     const isPanoramicOnInit = hasWingsOnInit && geom.wrapW >= 920;
     const rand = seededRand(4747);
     const hasExisting = particlesRef.current.length === EGG_GREETINGS.length;
+    lastOpacityRef.current = new Float32Array(EGG_GREETINGS.length).fill(-1);
 
     const syncFxCanvasSize = () => {
       const canvas = fxCanvasRef.current;
       const m = metricsRef.current;
       if (!canvas || !m) return;
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const dpr = Math.min(1.5, window.devicePixelRatio || 1);
       const cssW = Math.round(m.wrapW + FX_PAD_X * 2);
       const cssH = Math.round(m.wrapH + FX_PAD_TOP + FX_PAD_BOTTOM);
       const targetW = Math.round(cssW * dpr);
@@ -586,6 +655,9 @@ export const EggGreetingConstellation: React.FC<ConstellationProps> = ({
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
+      }
+      if (!fxCtxRef.current || fxCtxRef.current.canvas !== canvas) {
+        fxCtxRef.current = canvas.getContext('2d');
       }
     };
     syncFxCanvasSize();
@@ -776,8 +848,13 @@ export const EggGreetingConstellation: React.FC<ConstellationProps> = ({
     if (containerRef.current) ro.observe(containerRef.current);
 
     let cancelled = false;
+    let fontSyncRaf: number | null = null;
     const handleFontsDone = () => {
-      if (!cancelled) resyncMetrics();
+      if (cancelled || fontSyncRaf !== null) return;
+      fontSyncRaf = requestAnimationFrame(() => {
+        fontSyncRaf = null;
+        if (!cancelled) resyncMetrics();
+      });
     };
     const fontSet = typeof document !== 'undefined' ? document.fonts : undefined;
     if (fontSet) {
@@ -792,21 +869,22 @@ export const EggGreetingConstellation: React.FC<ConstellationProps> = ({
       i: number,
       p: GreetingParticle,
       glowRatio: number,
-      shimmerOpacity: number,
-      lightMode: boolean
+      shimmerOpacity: number
     ) => {
       const el = wordRefs.current[i];
       if (!el) return;
-      el.style.transform = `translate3d(${(p.x - p.w * 0.5).toFixed(2)}px, ${(p.y - p.h * 0.5).toFixed(2)}px, 0) rotate(${p.rot.toFixed(2)}deg) scale(${p.scale.toFixed(3)})`;
-      el.style.opacity = String(clamp(p.opacity + shimmerOpacity, 0, 1).toFixed(3));
-      const warmGlow = glowRatio > 0.04;
-      if (warmGlow) {
-        const gAlpha = (glowRatio * (lightMode ? 0.42 : 0.72)).toFixed(2);
-        el.style.textShadow = lightMode
-          ? `0 0 ${Math.round(8 + glowRatio * 10)}px rgba(184, 128, 36, ${gAlpha})`
-          : `0 0 ${Math.round(10 + glowRatio * 16)}px rgba(242, 206, 132, ${gAlpha})`;
-      } else if (el.style.textShadow) {
-        el.style.textShadow = '';
+      const compositeScale = p.scale + glowRatio * 0.035;
+      el.style.transform = `translate3d(${(p.x - p.w * 0.5).toFixed(2)}px, ${(p.y - p.h * 0.5).toFixed(2)}px, 0) rotate(${p.rot.toFixed(2)}deg) scale(${compositeScale.toFixed(3)})`;
+      const nextOpacity = clamp(p.opacity + shimmerOpacity, 0, 1);
+      const lastOp = lastOpacityRef.current;
+      if (
+        !lastOp ||
+        Math.abs(nextOpacity - lastOp[i]) >= 0.002 ||
+        (nextOpacity === 1 && lastOp[i] !== 1) ||
+        (nextOpacity === 0 && lastOp[i] !== 0)
+      ) {
+        el.style.opacity = nextOpacity.toFixed(3);
+        if (lastOp) lastOp[i] = nextOpacity;
       }
     };
 
@@ -818,40 +896,93 @@ export const EggGreetingConstellation: React.FC<ConstellationProps> = ({
       lightMode: boolean,
       warmth: number
     ) => {
-      if (pts.length < 2 || alpha <= 0.01) return;
-      for (let k = 1; k < pts.length; k++) {
-        const frac = k / (pts.length - 1);
-        const p0 = pts[k - 1];
-        const p1 = pts[k];
+      const len = pts.length;
+      if (len < 2 || alpha <= 0.02) return;
+      const outerBucket = Math.min(
+        BUCKET_LEVELS - 1,
+        Math.max(0, Math.floor(alpha * BUCKET_LEVELS))
+      );
+      const headBucket = Math.min(
+        BUCKET_LEVELS - 1,
+        Math.max(0, Math.floor(Math.min(1, alpha * 1.15) * BUCKET_LEVELS))
+      );
+      const prevGlobalAlpha = ctx.globalAlpha;
+      if (alpha < 0.22) {
+        ctx.globalAlpha = alpha / 0.22;
+      }
+
+      // Outer wake polyline along the comet tail
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x + FX_PAD_X, pts[0].y + FX_PAD_TOP);
+      for (let k = 1; k < len; k++) {
+        ctx.lineTo(pts[k].x + FX_PAD_X, pts[k].y + FX_PAD_TOP);
+      }
+      ctx.strokeStyle = lightMode
+        ? LIGHT_RIBBON_OUTER[outerBucket]
+        : DARK_RIBBON_OUTER[outerBucket];
+      ctx.lineWidth = Math.max(0.65, headWidth * 0.56);
+      ctx.stroke();
+
+      // Bright leading head over the front ~38% of trail points
+      const mid = Math.max(0, Math.floor((len - 1) * 0.62));
+      ctx.beginPath();
+      ctx.moveTo(pts[mid].x + FX_PAD_X, pts[mid].y + FX_PAD_TOP);
+      for (let k = mid + 1; k < len; k++) {
+        ctx.lineTo(pts[k].x + FX_PAD_X, pts[k].y + FX_PAD_TOP);
+      }
+      ctx.strokeStyle = lightMode
+        ? LIGHT_RIBBON_HEAD[headBucket]
+        : warmth > 0.45
+          ? DARK_RIBBON_HEAD[headBucket]
+          : DARK_RIBBON_OUTER[headBucket];
+      ctx.lineWidth = Math.max(0.95, headWidth * 0.92);
+      ctx.stroke();
+
+      if (alpha < 0.22) {
+        ctx.globalAlpha = prevGlobalAlpha;
+      }
+    };
+
+    const warmBuckets: number[][] = Array.from({ length: BUCKET_LEVELS }, () => []);
+    const amberBuckets: number[][] = Array.from({ length: BUCKET_LEVELS }, () => []);
+    const flushDiscBuckets = (
+      ctx: CanvasRenderingContext2D,
+      buckets: number[][],
+      palette: string[]
+    ) => {
+      const tau = Math.PI * 2;
+      for (let b = 0; b < BUCKET_LEVELS; b++) {
+        const pts = buckets[b];
+        if (pts.length === 0) continue;
         ctx.beginPath();
-        ctx.moveTo(p0.x + FX_PAD_X, p0.y + FX_PAD_TOP);
-        ctx.lineTo(p1.x + FX_PAD_X, p1.y + FX_PAD_TOP);
-        const segAlpha = alpha * frac * frac;
-        if (lightMode) {
-          ctx.strokeStyle =
-            frac > 0.72
-              ? `rgba(166, 114, 28, ${(segAlpha * 0.92).toFixed(3)})`
-              : `rgba(205, 152, 62, ${(segAlpha * 0.7).toFixed(3)})`;
-        } else {
-          ctx.strokeStyle =
-            frac > 0.78 && warmth > 0.45
-              ? `rgba(255, 246, 214, ${(segAlpha * 0.95).toFixed(3)})`
-              : `rgba(232, 184, 92, ${(segAlpha * 0.78).toFixed(3)})`;
+        for (let k = 0; k < pts.length; k += 3) {
+          const cx = pts[k];
+          const cy = pts[k + 1];
+          const cr = pts[k + 2];
+          ctx.moveTo(cx + cr, cy);
+          ctx.arc(cx, cy, cr, 0, tau);
         }
-        ctx.lineWidth = Math.max(0.4, headWidth * frac);
-        ctx.lineCap = 'round';
-        ctx.stroke();
+        ctx.fillStyle = palette[b];
+        ctx.fill();
+        pts.length = 0;
       }
     };
 
     const tick = (now: number) => {
+      if (cancelled || document.hidden || !inViewportRef.current) {
+        rafRef.current = null;
+        return;
+      }
       const dt = Math.min(0.028, Math.max(0.004, (now - lastNow) / 1000));
       lastNow = now;
       elapsed += dt;
 
       const list = particlesRef.current;
       const m = metricsRef.current;
-      if (!m || list.length === 0) return;
+      if (!m || list.length === 0) {
+        rafRef.current = null;
+        return;
+      }
 
       const hasWings = m.wrapW >= 580 && m.shellLeft >= 82;
       const isPanoramic = hasWings && m.wrapW >= 920;
@@ -1043,16 +1174,19 @@ export const EggGreetingConstellation: React.FC<ConstellationProps> = ({
               0.12
             : 0;
         const totalGlow = clamp(eruptGlow + waveShimmer * 2.2 + p.pulseBoost * 0.9, 0, 1);
-        paintParticle(i, p, totalGlow, waveShimmer * 0.65, lightMode);
+        paintParticle(i, p, totalGlow, waveShimmer * 0.65);
       }
 
       // 4. Render Volcanic Spark Fountain, Explosion Halo Flash & Word Comet Trails onto HiDPI Canvas
       const fxCanvas = fxCanvasRef.current;
-      const ctx = fxCanvas?.getContext('2d');
+      const ctx = fxCtxRef.current || fxCanvas?.getContext('2d') || null;
       if (fxCanvas && ctx) {
-        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        fxCtxRef.current = ctx;
+        const dpr = Math.min(1.5, window.devicePixelRatio || 1);
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.clearRect(0, 0, fxCanvas.width / dpr, fxCanvas.height / dpr);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
 
         const cxCanvas = m.originX + FX_PAD_X;
         const cyCanvas = m.craterY + FX_PAD_TOP;
@@ -1170,38 +1304,100 @@ export const EggGreetingConstellation: React.FC<ConstellationProps> = ({
           const alpha = sp.ambient
             ? Math.sin(lifeFrac * Math.PI) * (lightMode ? 0.42 : 0.52)
             : Math.pow(1 - lifeFrac, 1.35) * (lightMode ? 0.85 : 0.96);
+          if (alpha <= 0.025) continue;
 
           if (!sp.ambient) {
             drawRibbon(ctx, sp.trail, alpha, sp.size, lightMode, sp.warmth);
           }
 
-          // Bright molten spark head ember
+          // Batch molten spark & ambient dust discs by palette bucket (single fill per bucket)
           const hx = sp.x + FX_PAD_X;
           const hy = sp.y + FX_PAD_TOP;
-          ctx.beginPath();
-          ctx.arc(hx, hy, sp.ambient ? sp.size * 0.85 : sp.size * 0.72, 0, Math.PI * 2);
-          ctx.fillStyle = lightMode
-            ? `rgba(166, 114, 24, ${alpha.toFixed(3)})`
-            : sp.warmth > 0.55
-              ? `rgba(255, 248, 224, ${alpha.toFixed(3)})`
-              : `rgba(232, 186, 98, ${alpha.toFixed(3)})`;
-          ctx.fill();
+          const hr = sp.ambient ? sp.size * 0.85 : sp.size * 0.72;
+          const bucketIdx = Math.min(
+            BUCKET_LEVELS - 1,
+            Math.max(0, Math.floor(alpha * BUCKET_LEVELS))
+          );
+          if (lightMode || sp.warmth > 0.55) {
+            warmBuckets[bucketIdx].push(hx, hy, hr);
+          } else {
+            amberBuckets[bucketIdx].push(hx, hy, hr);
+          }
+        }
+
+        flushDiscBuckets(
+          ctx,
+          warmBuckets,
+          lightMode ? LIGHT_SPARK_HEAD : DARK_SPARK_WARM
+        );
+        if (!lightMode) {
+          flushDiscBuckets(ctx, amberBuckets, DARK_SPARK_AMBER);
         }
       }
 
-      rafRef.current = requestAnimationFrame(tick);
+      if (!cancelled && !document.hidden && inViewportRef.current) {
+        rafRef.current = requestAnimationFrame(tick);
+      } else {
+        rafRef.current = null;
+      }
     };
 
-    rafRef.current = requestAnimationFrame(tick);
+    const startLoop = () => {
+      if (cancelled || document.hidden || !inViewportRef.current) return;
+      if (rafRef.current === null) {
+        lastNow = performance.now();
+        rafRef.current = requestAnimationFrame(tick);
+      }
+    };
 
-    return () => {
-      cancelled = true;
-      ro.disconnect();
-      fontSet?.removeEventListener?.('loadingdone', handleFontsDone);
+    const stopLoop = () => {
       if (rafRef.current !== null) {
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        stopLoop();
+      } else {
+        startLoop();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    const io =
+      typeof IntersectionObserver !== 'undefined' && containerRef.current
+        ? new IntersectionObserver(
+            (entries) => {
+              const visible = entries[0]?.isIntersecting ?? true;
+              inViewportRef.current = visible;
+              if (visible) {
+                startLoop();
+              } else {
+                stopLoop();
+              }
+            },
+            { threshold: 0.01 }
+          )
+        : null;
+    if (io && containerRef.current) {
+      io.observe(containerRef.current);
+    }
+
+    startLoop();
+
+    return () => {
+      cancelled = true;
+      ro.disconnect();
+      io?.disconnect();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      fontSet?.removeEventListener?.('loadingdone', handleFontsDone);
+      if (fontSyncRaf !== null) {
+        cancelAnimationFrame(fontSyncRaf);
+        fontSyncRaf = null;
+      }
+      stopLoop();
     };
   }, [isCracked, stageRef]);
 
