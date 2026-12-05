@@ -768,6 +768,21 @@ function buildInitialPhysics(
   return { pieces, crumbs: [...preDroppedCrumbs, ...extraCrumbs] };
 }
 
+/** Rebinds a cached 2D context automatically whenever React remounts its backing canvas. */
+function getCached2dContext(
+  canvas: HTMLCanvasElement | null,
+  ctxRef: React.MutableRefObject<CanvasRenderingContext2D | null>
+): CanvasRenderingContext2D | null {
+  if (!canvas) {
+    ctxRef.current = null;
+    return null;
+  }
+  if (!ctxRef.current || ctxRef.current.canvas !== canvas) {
+    ctxRef.current = canvas.getContext('2d');
+  }
+  return ctxRef.current;
+}
+
 export const ArtifactEggSection: React.FC = () => {
   const { theme } = useTheme();
   const isLight = theme === 'light';
@@ -931,10 +946,8 @@ export const ArtifactEggSection: React.FC = () => {
         }
       }
 
-      if (!intactCtxRef.current && intactCanvasRef.current) {
-        intactCtxRef.current = intactCanvasRef.current.getContext('2d');
-      }
-      intactCtxRef.current?.putImageData(buffer, 0, 0);
+      const intactCtx = getCached2dContext(intactCanvasRef.current, intactCtxRef);
+      intactCtx?.putImageData(buffer, 0, 0);
     },
     [eggMap]
   );
@@ -947,10 +960,7 @@ export const ArtifactEggSection: React.FC = () => {
       const sprites = shardSpritesRef.current;
       if (!canvas || !state) return;
 
-      if (!shatterCtxRef.current) {
-        shatterCtxRef.current = canvas.getContext('2d');
-      }
-      const ctx = shatterCtxRef.current;
+      const ctx = getCached2dContext(canvas, shatterCtxRef);
       if (!ctx) return;
 
       ctx.save();
@@ -1111,11 +1121,13 @@ export const ArtifactEggSection: React.FC = () => {
       if (preCrumbsRef.current.length > 0) {
         physicsRef.current = { pieces: [], crumbs: preCrumbsRef.current, burstAge: 1 };
         renderShatterFrame(isLight);
-      } else if (shatterCanvasRef.current) {
-        if (!shatterCtxRef.current) {
-          shatterCtxRef.current = shatterCanvasRef.current.getContext('2d');
-        }
-        shatterCtxRef.current?.clearRect(0, 0, CANVAS_W, CANVAS_H);
+      } else {
+        getCached2dContext(shatterCanvasRef.current, shatterCtxRef)?.clearRect(
+          0,
+          0,
+          CANVAS_W,
+          CANVAS_H
+        );
       }
     } else if (typeof document !== 'undefined') {
       ensureShardSprites(isLight);
@@ -1383,10 +1395,16 @@ export const ArtifactEggSection: React.FC = () => {
   const handleReset = (e?: React.MouseEvent) => {
     e?.stopPropagation();
     sounds.playApertureClick();
+    if (lightRafRef.current !== null) {
+      cancelAnimationFrame(lightRafRef.current);
+      lightRafRef.current = null;
+    }
     if (physicsRafRef.current !== null) {
       cancelAnimationFrame(physicsRafRef.current);
       physicsRafRef.current = null;
     }
+    intactCtxRef.current = null;
+    hoverTargetRef.current = { x: 0, y: 0 };
     preCrumbsRef.current = [];
     physicsRef.current = null;
     setTaps(0);
